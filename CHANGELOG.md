@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.0
+  * Checkpoint state during `FULL_TABLE` loads so an interrupted sync resumes from its last completed page
+  * Added optional `page_size` config for checkpointed `FULL_TABLE` streams
+
 
 ## 0.2.0
   * Added OAuth 2.0 authentication support alongside existing username/password auth

@@ -144,6 +144,26 @@ Create a `config.json` file with your Workday credentials and settings:
 | `enable_wssecurity_fallback` | No | `false` | When `true`, falls back to username/password if OAuth fails |
 | `username` | No | — | ISU username — required only when `enable_wssecurity_fallback` is `true` |
 | `password` | No | — | ISU password — required only when `enable_wssecurity_fallback` is `true` |
+| `page_size` | No | Workday default (100) | Records per page (`Response_Filter.Count`, 1-999) for checkpointed `FULL_TABLE` streams. Invalid values are ignored |
+
+#### Resuming interrupted `FULL_TABLE` loads
+
+A selected `FULL_TABLE` stream (root stream, no children) saves a resume point after each completed page, so an interrupted run continues from its last completed page instead of restarting. The checkpoint is stored under the stream's bookmark and removed when the stream completes:
+
+```json
+{
+    "currently_syncing": "human_resources_job_categories",
+    "bookmarks": {
+        "human_resources_job_categories": {
+            "full_table_checkpoint": {"page": 3, "page_size": null, "last_key": "<key_value of the last record on page 3>"}
+        }
+    }
+}
+```
+
+On resume the tap re-reads the checkpointed page and continues only if it still ends on the same `key_value`; otherwise it logs a warning and does a normal full load. Checkpointing stops (and any written checkpoint is withdrawn) when pages do not advance, a page is empty before the last page, or a `key_value` is missing or repeated.
+
+Not checkpointed: `INCREMENTAL` streams, `financial_management_ledgers` (custom read path), and streams with a missing or invalid saved checkpoint. Streams that fit in one page never emit a checkpoint.
 
 
 Optionally, you can also create a `state.json` file to track sync progress:

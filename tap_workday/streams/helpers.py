@@ -162,14 +162,23 @@ def safe_get_records(serialized: dict, data_key: str):
 class WorkdayPaginator:
     """Centralized pagination handler for Workday SOAP operations"""
 
-    def __init__(self, client, operation_name):
+    def __init__(self, client, operation_name, page_size=None):
         self.client = client
         self.operation_name = operation_name
+        # Optional Response_Filter.Count; None keeps the Workday default page size.
+        self.page_size = page_size
+
+    def _response_filter(self, page):
+        """Build the Response_Filter for a page, adding Count when configured."""
+        response_filter = {"Page": page}
+        if self.page_size:
+            response_filter["Count"] = self.page_size
+        return response_filter
 
     def _try_pagination_strategies(self, page, custom_params=None):
         """Try each pagination strategy in order of preference."""
         def call_with_response_filter(page):
-            params = {"Response_Filter": {"Page": page}}
+            params = {"Response_Filter": self._response_filter(page)}
             if custom_params:
                 params.update(custom_params)
             return self.client.call(self.operation_name, **params)
@@ -195,14 +204,14 @@ class WorkdayPaginator:
             request_ref = {
                 "Get_Ledger_Account_Summaries": {"Ledger_Reference": []}
             }.get(self.operation_name, {})
-            params = {"Request_Reference": request_ref, "Response_Filter": {"Page": page}}
+            params = {"Request_Reference": request_ref, "Response_Filter": self._response_filter(page)}
             if custom_params:
                 params.update(custom_params)
             return self.client.call(self.operation_name, **params)
 
         def call_with_raw_response_fallback(page):
             """Fallback strategy using raw response handling for problematic operations."""
-            params = {"Response_Filter": {"Page": page}}
+            params = {"Response_Filter": self._response_filter(page)}
             if custom_params:
                 params.update(custom_params)
             if hasattr(self.client, 'call_with_raw_response'):
@@ -226,6 +235,45 @@ class WorkdayPaginator:
                 continue
         raise RuntimeError(f"All pagination strategies failed for {self.operation_name}")
 
+    @staticmethod
+    def _read_paging(serialized, page):
+        """Return (current_page, total_pages) from Response_Results, defaulting defensively."""
+        results = serialized.get("Response_Results", {})
+        # Defensive: handle missing, None values, or list format
+        if isinstance(results, list):
+            # Use first element if list is not empty, else empty dict
+            results = results[0] if results else {}
+
+        total_pages_val = results.get("Total_Pages")
+        page_val = results.get("Page")
+        try:
+            total_pages = int(total_pages_val) if total_pages_val is not None else 1
+        except (ValueError, TypeError):
+            total_pages = 1
+        try:
+            current_page = int(page_val) if page_val is not None else page
+        except (ValueError, TypeError):
+            current_page = page
+        return current_page, total_pages
+
+    def fetch_page(self, page, data_key, custom_params=None):
+        """Fetch one page and return (records, current_page, total_pages)."""
+        response = self._try_pagination_strategies(page, custom_params)
+        serialized = serialize_object(response)
+        records = safe_get_records(serialized, data_key)
+        current_page, total_pages = self._read_paging(serialized, page)
+        return records, current_page, total_pages
+
+    def iter_pages(self, data_key, custom_params=None, start_page=1):
+        """Yield (current_page, total_pages, records) one page at a time from start_page."""
+        page = start_page
+        total_pages = start_page
+        while page <= total_pages:
+            records, current_page, total_pages = self.fetch_page(page, data_key, custom_params)
+            yield current_page, total_pages, records
+            # max() guarantees progress even if the server echoes a stale page number.
+            page = max(current_page, page) + 1
+
     def paginate_operation(self, data_key, custom_params=None, max_pages=None):
         """Handles pagination and returns all records for a Workday operation.
 
@@ -243,27 +291,8 @@ class WorkdayPaginator:
         total_pages = 1
 
         while page <= total_pages and (max_pages is None or page <= max_pages):
-            response = self._try_pagination_strategies(page, custom_params)
-            serialized = serialize_object(response)
-            records = safe_get_records(serialized, data_key)
+            records, current_page, total_pages = self.fetch_page(page, data_key, custom_params)
             all_records.extend(records)
-
-            results = serialized.get("Response_Results", {})
-            # Defensive: handle missing, None values, or list format
-            if isinstance(results, list):
-                # Use first element if list is not empty, else empty dict
-                results = results[0] if results else {}
-
-            total_pages_val = results.get("Total_Pages")
-            page_val = results.get("Page")
-            try:
-                total_pages = int(total_pages_val) if total_pages_val is not None else 1
-            except (ValueError, TypeError):
-                total_pages = 1
-            try:
-                current_page = int(page_val) if page_val is not None else page
-            except (ValueError, TypeError):
-                current_page = page
 
             # Log progress for large datasets
             if total_pages > 10 and (page % 10 == 0 or page == 1):
@@ -312,6 +341,16 @@ def _extract_key_value(record, wid_key):
     return None
 
 
+def add_key_values(records, wid_key):
+    """Set record["key_value"] from the WID in wid_key's reference, when present."""
+    if not wid_key:
+        return
+    for record in records:
+        key_value = _extract_key_value(record, wid_key)
+        if key_value:
+            record["key_value"] = key_value
+
+
 def call_workday_operation(client, operation_name: str, data_key: str, wid_key=None, custom_params=None):
     """
     Call a Workday SOAP operation and retrieve all paginated records.
@@ -328,14 +367,7 @@ def call_workday_operation(client, operation_name: str, data_key: str, wid_key=N
         list: All records retrieved from the operation under data_key.
     """
     records = _workday_paginate(client, operation_name, data_key, custom_params=custom_params)
-    
-    # Add key_value to each record if wid_key is provided
-    if wid_key:
-        for record in records:
-            key_value = _extract_key_value(record, wid_key)
-            if key_value:
-                record["key_value"] = key_value
-    
+    add_key_values(records, wid_key)
     return records
 
 

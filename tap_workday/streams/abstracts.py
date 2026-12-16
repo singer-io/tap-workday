@@ -1,3 +1,4 @@
+import copy
 import json
 from abc import ABC, abstractmethod
 from datetime import date, datetime, timezone
@@ -16,9 +17,23 @@ from singer import (
 )
 
 from tap_workday.client import Client, DefaultValues, _AUTH_MODE_WSSECURITY
-from tap_workday.streams.helpers import call_workday_operation, emit_full_table
+from tap_workday.streams.checkpoint import (
+    build_checkpoint,
+    clear_checkpoint,
+    read_checkpoint,
+    write_checkpoint,
+)
+from tap_workday.streams.helpers import (
+    WorkdayPaginator,
+    add_key_values,
+    call_workday_operation,
+    emit_full_table,
+)
 
 LOGGER = get_logger()
+
+# Workday caps Response_Filter.Count at 999.
+MAX_PAGE_SIZE = 999
 
 
 class BaseStream(ABC):
@@ -446,6 +461,143 @@ class WorkdayTableStream(FullTableStream):
         """
         return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
+    def _is_checkpoint_eligible(self):
+        """True for a selected, root, FULL_TABLE stream with no children."""
+        return (
+            self.replication_method == "FULL_TABLE"
+            and not self.replication_keys
+            and bool(self.is_selected())
+            and not self.parent
+            and not self.children
+            and not self.child_to_sync
+        )
+
+    def _get_page_size(self):
+        """Optional `page_size` config (Response_Filter.Count); None keeps Workday's default."""
+        raw = self.client.config.get("page_size")
+        if raw in (None, ""):
+            return None
+        try:
+            size = int(raw)
+        except (TypeError, ValueError):
+            size = 0
+        if not 1 <= size <= MAX_PAGE_SIZE:
+            LOGGER.warning(
+                "Ignoring invalid page_size %r (must be 1-%d); using the Workday default",
+                raw, MAX_PAGE_SIZE,
+            )
+            return None
+        return size
+
+    @staticmethod
+    def _page_keys(records):
+        return [r.get("key_value") if isinstance(r, dict) else None for r in records]
+
+    def _verify_checkpoint(self, paginator, saved, custom_params):
+        """Re-read the checkpointed page and confirm it is still the same page.
+
+        Returns the page's keys when resuming is safe, else None (caller does a full load).
+        """
+        try:
+            records, current_page, total_pages = paginator.fetch_page(
+                saved["page"], self.data_key, custom_params
+            )
+        except Exception as exc:  # pylint: disable=broad-except
+            LOGGER.warning(
+                "Resume check failed for stream '%s' (%s: %s); running a full load",
+                self.tap_stream_id, type(exc).__name__, exc,
+            )
+            return None
+
+        add_key_values(records, self.wid_key)
+        keys = self._page_keys(records)
+        # The page must still exist, be followed by more pages, and end on the same row.
+        if (
+            current_page != saved["page"]
+            or current_page >= total_pages
+            or not keys
+            or keys[-1] != saved["last_key"]
+        ):
+            LOGGER.warning(
+                "Checkpoint for stream '%s' no longer matches the source; running a full load",
+                self.tap_stream_id,
+            )
+            return None
+        return {k for k in keys if isinstance(k, str)}
+
+    @staticmethod
+    def _checkpoint_problem(page, expected_page, total_pages, records, keys, seen_keys):
+        """Return why checkpointing must stop for this page, or None if it is safe."""
+        if page != expected_page:
+            return "paging did not advance as requested"
+        if not records and page < total_pages:
+            return "empty page before the last page"
+        if any(not isinstance(k, str) or not k for k in keys):
+            return "record key_value is missing or not a string"
+        if len(set(keys)) != len(keys) or seen_keys.intersection(keys):
+            return "duplicate keys across pages (unstable order)"
+        return None
+
+    def _iter_checkpointed_records(self, client, state, snapshot, custom_params):
+        """Yield records page by page, emitting a resume point after each completed page.
+
+        A page's checkpoint is written only when the consumer asks for the next
+        record, i.e. after every record of that page has been written.
+        """
+        stream_id = self.tap_stream_id
+        page_size = self._get_page_size()
+        paginator = WorkdayPaginator(client, self.operation_name, page_size=page_size)
+        seen_keys = set()
+        start_page = 1
+
+        saved = read_checkpoint(state, stream_id, page_size)
+        verified_keys = self._verify_checkpoint(paginator, saved, custom_params) if saved else None
+        if verified_keys is not None:
+            start_page = saved["page"] + 1
+            seen_keys.update(verified_keys)
+            LOGGER.info("Resuming stream '%s' from page %d", stream_id, start_page)
+        elif clear_checkpoint(stream_id, state, snapshot):
+            write_state(snapshot)
+
+        checkpointing = True
+        expected_page = start_page
+        for page, total_pages, records in paginator.iter_pages(
+            self.data_key, custom_params, start_page
+        ):
+            add_key_values(records, self.wid_key)
+            keys = self._page_keys(records)
+            if checkpointing:
+                problem = self._checkpoint_problem(
+                    page, expected_page, total_pages, records, keys, seen_keys
+                )
+                if problem:
+                    checkpointing = False
+                    LOGGER.warning(
+                        "Stopping checkpointing for stream '%s': %s", stream_id, problem
+                    )
+                    if clear_checkpoint(stream_id, state, snapshot):
+                        write_state(snapshot)
+                else:
+                    seen_keys.update(keys)
+            expected_page = page + 1
+
+            yield from records
+
+            if checkpointing and page < total_pages:
+                write_checkpoint(
+                    snapshot, stream_id, build_checkpoint(page, page_size, keys[-1])
+                )
+
+    def _sync_with_checkpoints(self, client, state, custom_params):
+        """FULL_TABLE sync that persists a resume point after each completed page."""
+        # Emit from a copy taken now so other streams' in-memory state is never leaked.
+        snapshot = copy.deepcopy(state)
+        records = self._iter_checkpointed_records(client, state, snapshot, custom_params)
+        count = emit_full_table(self, records)
+        if clear_checkpoint(self.tap_stream_id, state, snapshot):
+            write_state(state)
+        return count
+
     def sync(self, state, transformer, parent_obj=None):
         """Synchronize records for WorkdayTableStream.
 
@@ -490,6 +642,8 @@ class WorkdayTableStream(FullTableStream):
             )
             sync_start_time = self._get_sync_start_time()
         custom_params = self.build_filter_params(updated_since, sync_start_time) or None
+        if self._is_checkpoint_eligible():
+            return self._sync_with_checkpoints(client, state, custom_params)
         records = call_workday_operation(
             client, self.operation_name, self.data_key,
             custom_params=custom_params, wid_key=self.wid_key
@@ -513,5 +667,8 @@ class WorkdayTableStream(FullTableStream):
             else:
                 new_bookmark = sync_start_time
             state = write_bookmark(state, self.tap_stream_id, bookmark_key, new_bookmark)
+            write_state(state)
+        # Drop any stale checkpoint (e.g. stream became ineligible since it was saved).
+        if clear_checkpoint(self.tap_stream_id, state):
             write_state(state)
         return count
